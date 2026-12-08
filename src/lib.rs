@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-lamp — display backlight & DDC/CI brightness control.
 //!
 //! Reads/writes /sys/class/backlight entries, lists controls,
