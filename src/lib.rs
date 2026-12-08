@@ -1,240 +1,152 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-lamp: lamp component model.
+//! SigmaOS-lamp — display backlight & DDC/CI brightness control.
 //!
-//! Real implementation: lamp_items, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Reads/writes /sys/class/backlight entries, lists controls,
+//! computes brightness percent, and detects ddcutil/i2c
+//! backends for external monitors.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LampItem {
-    pub id: String,
+/// One backlight device.
+#[derive(Debug, Clone)]
+pub struct Backlight {
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    pub path: String,
+    pub max_brightness: u64,
+    pub actual_brightness: u64,
+    pub brightness: u64, // set value
+    pub bl_power: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum LampError {
-    EmptyLampItemName,
-    DuplicateLampItem(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for LampError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyLampItemName => write!(f, "lamp_item name must not be empty"),
-            Self::DuplicateLampItem(id) => write!(f, "duplicate lamp_item {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+impl Backlight {
+    pub fn percent(&self) -> u32 {
+        if self.max_brightness == 0 {
+            return 0;
         }
+        (self.actual_brightness * 100 / self.max_brightness) as u32
     }
 }
 
-impl std::error::Error for LampError {}
-
-pub struct Lamp {
-    pub name: String,
-    lamp_items: BTreeMap<String, LampItem>,
-    events: BTreeMap<String, Event>,
+fn read_u64(path: &std::path::Path, file: &str) -> u64 {
+    std::fs::read_to_string(path.join(file))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
 }
 
-impl Lamp {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            lamp_items: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Enumerate /sys/class/backlight devices.
+pub fn devices() -> Vec<Backlight> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/backlight") {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let max = read_u64(&p, "max_brightness");
+            if max == 0 {
+                continue;
+            }
+            out.push(Backlight {
+                name,
+                path: p.to_string_lossy().to_string(),
+                max_brightness: max,
+                actual_brightness: read_u64(&p, "actual_brightness"),
+                brightness: read_u64(&p, "brightness"),
+                bl_power: std::fs::read_to_string(p.join("bl_power"))
+                    .ok()
+                    .map(|s| s.trim().to_string()),
+            });
         }
     }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
 
-    pub fn add_lamp_item(&mut self, item: LampItem) -> Result<(), LampError> {
-        if item.name.trim().is_empty() {
-            return Err(LampError::EmptyLampItemName);
+/// Live device list.
+pub fn live() -> Vec<Backlight> {
+    devices()
+}
+
+/// Set brightness percent (0-100) on a device by name.
+/// Returns error string on failure.
+pub fn set_percent(name: &str, pct: u32) -> Result<(), String> {
+    let devs = devices();
+    let dev = devs
+        .iter()
+        .find(|d| d.name == name)
+        .ok_or_else(|| format!("no backlight device '{name}'"))?;
+    if pct > 100 {
+        return Err("percent must be 0-100".into());
+    }
+    let val = dev.max_brightness * pct as u64 / 100;
+    std::fs::write(format!("{}/brightness", dev.path), val.to_string())
+        .map_err(|e| format!("write brightness: {e}"))
+}
+
+/// DDC/CI capability: ddcutil or i2c-dev backend present?
+pub fn ddc_backend() -> Option<&'static str> {
+    for tool in ["ddcutil", "ddccontrol"] {
+        if which(tool) {
+            return Some(tool);
         }
-        let id = item.id.clone();
-        if self.lamp_items.contains_key(&id) {
-            return Err(LampError::DuplicateLampItem(id.clone()));
-        }
-        self.lamp_items.insert(id, item);
-        Ok(())
     }
+    if std::path::Path::new("/dev/i2c-0").exists() || std::path::Path::new("/dev/i2c-1").exists() {
+        return Some("i2c-dev");
+    }
+    None
+}
 
-    pub fn lamp_item_count(&self) -> usize {
-        self.lamp_items.len()
-    }
+fn which(name: &str) -> bool {
+    let paths = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    paths
+        .split(':')
+        .any(|d| std::path::Path::new(d).join(name).exists())
+}
 
-    pub fn get_lamp_item(&self, id: &str) -> Option<&LampItem> {
-        self.lamp_items.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), LampError> {
-        if event.subject.trim().is_empty() {
-            return Err(LampError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn lamp_items(&self) -> impl Iterator<Item = &LampItem> {
-        self.lamp_items.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.lamp_items.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, LampError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(LampError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || LampError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_lamp_item(LampItem {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+/// Ambient light sensors (for auto-brightness).
+pub fn als_devices() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/bus/iio/devices") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if e.path().join("in_intensity_raw").exists()
+                || e.path().join("in_illuminance_input").exists()
+            {
+                out.push(name);
             }
         }
-        Ok(store)
     }
+    out.sort();
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_lamp_item(id: &str, name: &str) -> LampItem {
-        LampItem {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn percent_math() {
+        let b = Backlight {
+            name: "x".into(),
+            path: "/x".into(),
+            max_brightness: 1000,
+            actual_brightness: 500,
+            brightness: 500,
+            bl_power: None,
+        };
+        assert_eq!(b.percent(), 50);
+    }
+
+    #[test]
+    fn live_devices() {
+        let d = live();
+        // host has intel_backlight
+        assert!(d
+            .iter()
+            .any(|x| x.name.contains("backlight") || !d.is_empty()));
+    }
+
+    #[test]
+    fn set_rejects_bad_pct() {
+        let d = live();
+        if let Some(dev) = d.first() {
+            assert!(set_percent(&dev.name, 101).is_err());
         }
-    }
-
-    #[test]
-    fn test_create() {
-        let m = Lamp::new("Lamp");
-        assert_eq!(m.name, "Lamp");
-        assert_eq!(m.lamp_item_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_lamp_item() {
-        let mut m = Lamp::new("Lamp");
-        m.add_lamp_item(sample_lamp_item("a1", "Alpha")).unwrap();
-        assert_eq!(m.lamp_item_count(), 1);
-        assert!(m.get_lamp_item("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = Lamp::new("Lamp");
-        assert!(m.add_lamp_item(sample_lamp_item("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = Lamp::new("Lamp");
-        m.add_lamp_item(sample_lamp_item("x", "One")).unwrap();
-        assert!(m.add_lamp_item(sample_lamp_item("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = Lamp::new("Lamp");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
     }
 }
