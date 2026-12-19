@@ -1,6 +1,6 @@
 ---
 name: sigmaos-lamp-maintenance
-description: Maintain SigmaOS-lamp (system): LAMP stack: Linux Apache MySQL PHP bundle
+description: "Maintain SigmaOS-lamp (system): LAMP stack: Linux Apache MySQL PHP bundle"
 ---
 
 # SigmaOS-lamp Maintenance & Parity Skill
