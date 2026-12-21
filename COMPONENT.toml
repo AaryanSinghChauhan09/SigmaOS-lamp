@@ -7,7 +7,7 @@ description = "LAMP stack: Linux Apache MySQL PHP bundle"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-lamp"]
 depends_on = []
 
 [maturity]
