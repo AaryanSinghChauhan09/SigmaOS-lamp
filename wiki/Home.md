@@ -4,7 +4,7 @@ LAMP stack: Linux Apache MySQL PHP bundle
 
 ## Overview
 
-`SigmaOS-lamp` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-lamp` — LAMP stack: Linux Apache MySQL PHP bundle. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
