@@ -6,7 +6,7 @@ LAMP stack: Linux Apache MySQL PHP bundle
 
 SigmaOS-lamp is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** beta
 
-**Provides:** `component`
+**Provides:** `sigmaos-lamp`
 
 **Depends on:** (none)
 
